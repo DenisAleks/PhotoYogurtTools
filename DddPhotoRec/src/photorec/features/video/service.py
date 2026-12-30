@@ -1,3 +1,4 @@
+
 from pathlib import Path
 from typing import Callable, List, Optional, Set
 
@@ -17,6 +18,7 @@ ProgressCallback = Callable[[int, int], None]     # overall: done files / total
 FileProgressCallback = Callable[[float], None]    # current file: 0.0 .. 1.0
 
 BACKUP_FOLDER_NAME = "_Backup"
+FAILED_FOLDER_NAME = "_Convertion_failed"
 
 # Containers treated as current: "Convert to MP4" leaves these untouched.
 MODERN_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov"}
@@ -53,6 +55,7 @@ class VideoCompressorService:
         self._downscale = downscale_720
         self._threshold = int(threshold_mb * 1024 * 1024)
         self._backup_root = self._input / BACKUP_FOLDER_NAME
+        self._failed_root = self._input / FAILED_FOLDER_NAME
 
         self._log_callback = log
         self._cancel_check = cancel_check
@@ -70,7 +73,11 @@ class VideoCompressorService:
         videos = [
             f
             for f in files
-            if not is_image(f) and self._backup_root not in f.parents
+            if (
+                not is_image(f)
+                and self._backup_root not in f.parents
+                and self._failed_root not in f.parents
+            )
         ]
 
         self._log(f"Videos found: {len(videos)}")
@@ -108,14 +115,18 @@ class VideoCompressorService:
 
             temp = video.with_name(f"{video.stem}.__enc__.mp4")
 
-            ok = await encode_h264(
-                source=video,
-                destination=temp,
-                crf=self._crf,
-                downscale_720=downscale_this,
-                progress=self._set_file_progress,
-                cancel_check=self._is_cancelled,
-            )
+            try:
+                ok = await encode_h264(
+                    source=video,
+                    destination=temp,
+                    crf=self._crf,
+                    downscale_720=downscale_this,
+                    progress=self._set_file_progress,
+                    cancel_check=self._is_cancelled,
+                )
+            except Exception as error:
+                ok = False
+                self._log(f"   FFmpeg error: {error}")
 
             if self._is_cancelled():
                 self._cleanup(temp)
@@ -125,7 +136,8 @@ class VideoCompressorService:
             if not ok or not temp.exists():
                 failed += 1
                 self._cleanup(temp)
-                self._log("   failed — kept original.")
+                self._move_to_failed(video)
+                self._log(f"   failed — moved to {FAILED_FOLDER_NAME}/.")
                 self._report_overall(i, total)
                 continue
 
@@ -144,7 +156,17 @@ class VideoCompressorService:
                 except OSError as error:
                     failed += 1
                     self._cleanup(temp)
-                    self._log(f"   SKIPPED (locked/permission): {video} — {error}")
+                    moved = self._move_to_failed(video)
+                    if moved:
+                        self._log(
+                            f"   failed (locked/permission): moved original to "
+                            f"{FAILED_FOLDER_NAME}/ — {error}"
+                        )
+                    else:
+                        self._log(
+                            f"   failed (locked/permission): could not move original "
+                            f"to {FAILED_FOLDER_NAME}/ — {error}"
+                        )
                     self._report_overall(i, total)
                     continue
 
@@ -190,7 +212,11 @@ class VideoCompressorService:
         videos = [
             f
             for f in files
-            if not is_image(f) and self._backup_root not in f.parents
+            if (
+                not is_image(f)
+                and self._backup_root not in f.parents
+                and self._failed_root not in f.parents
+            )
         ]
         legacy = [
             v for v in videos if v.suffix.lower() not in MODERN_VIDEO_EXTENSIONS
@@ -224,12 +250,16 @@ class VideoCompressorService:
 
             temp = video.with_name(f"{video.stem}.__conv__.mp4")
 
-            mode = await convert_to_mp4(
-                source=video,
-                destination=temp,
-                progress=self._set_file_progress,
-                cancel_check=self._is_cancelled,
-            )
+            try:
+                mode = await convert_to_mp4(
+                    source=video,
+                    destination=temp,
+                    progress=self._set_file_progress,
+                    cancel_check=self._is_cancelled,
+                )
+            except Exception as error:
+                mode = None
+                self._log(f"   FFmpeg error: {error}")
 
             if self._is_cancelled():
                 self._cleanup(temp)
@@ -239,7 +269,8 @@ class VideoCompressorService:
             if mode is None or not temp.exists():
                 failed += 1
                 self._cleanup(temp)
-                self._log("   failed — kept original.")
+                self._move_to_failed(video)
+                self._log(f"   failed — moved to {FAILED_FOLDER_NAME}/.")
                 self._report_overall(i, total)
                 continue
 
@@ -252,7 +283,17 @@ class VideoCompressorService:
             except OSError as error:
                 failed += 1
                 self._cleanup(temp)
-                self._log(f"   SKIPPED (locked/permission): {video} — {error}")
+                moved = self._move_to_failed(video)
+                if moved:
+                    self._log(
+                        f"   failed (locked/permission): moved original to "
+                        f"{FAILED_FOLDER_NAME}/ — {error}"
+                    )
+                else:
+                    self._log(
+                        f"   failed (locked/permission): could not move original "
+                        f"to {FAILED_FOLDER_NAME}/ — {error}"
+                    )
                 self._report_overall(i, total)
                 continue
 
@@ -284,6 +325,31 @@ class VideoCompressorService:
         destination = self._backup_root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         safe_move(video, destination)
+
+    def _move_to_failed(self, video: Path) -> bool:
+        """Move a failed source video into _Convertion_failed/.
+
+        Preserve its path relative to the input folder. If the source was
+        already moved to _Backup before a later operation failed, move it
+        from there instead.
+        """
+        relative = video.relative_to(self._input)
+        backup_source = self._backup_root / relative
+        source = video if video.exists() else backup_source
+
+        if not source.exists():
+            self._log(f"   WARNING: original file not found: {video}")
+            return False
+
+        destination = self._failed_root / relative
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination = self._reserve(destination, set())
+            safe_move(source, destination)
+            return True
+        except Exception as error:
+            self._log(f"   WARNING: could not move failed file: {error}")
+            return False
 
     def _reserve(self, relative_path: Path, planned: Set[Path]) -> Path:
         destination = relative_path
@@ -335,3 +401,5 @@ class VideoCompressorService:
     def _log(self, message: str) -> None:
         if self._log_callback is not None:
             self._log_callback(message)
+
+
